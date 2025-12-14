@@ -1,0 +1,156 @@
+# The code is a script for data collection (Web Scraping) from the OpenSooq website, Cars section.
+# It contains two main functions:
+import requests
+from bs4 import BeautifulSoup
+import csv
+import time
+
+#  Setting the header (User-Agent) so that the server does not block us
+headers = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36"
+}
+
+#  Base URL for the Cars section in OpenSooq
+base_url = "https://ps.opensooq.com/ar/سيارات-ومركبات"
+
+data = []                # To store all ads
+all_features_set = set() # To collect all possible features that may appear in the ads
+
+# ===============================
+# 1. get_ads_from_page(page_num)
+# Its function is to return all ads from a single page.
+# It takes the page number (page_num).
+# It builds the page link (base_url?page=number).
+# It sends an HTTP request using the requests library.
+# It uses BeautifulSoup to parse the HTML code.
+# It searches for all ads inside the page (<a> elements with class starting with sc-55d72105-0).
+# It returns the list of ads found on the page.
+
+# ===============================
+def get_ads_from_page(page_num):
+    url = f"{base_url}?page={page_num}"
+    response = requests.get(url, headers=headers)
+    soup = BeautifulSoup(response.text, "html.parser")
+
+    # Identify ads based on the class
+    ads = soup.find_all("a", class_=lambda x: x and x.startswith("sc-55d72105-0"))
+    return ads
+
+# ===============================
+# 2. extract_features(ad_soup)
+# Its function is to get all car details from a single ad.
+# It takes the content of one ad (ad_soup = the ad’s page).
+# It searches for the information section (<section id="PostViewInformation">).
+# It extracts all <li> elements inside this section.
+# For each element, it gets the property name (key such as: year of manufacture, fuel type…) and its value (next to it).
+# If it doesn’t easily find the value, it tries to get it from the second <p>.
+# It records the found properties in a dictionary (dict).
+# It returns this dictionary.
+
+# ===============================
+def extract_features(ad_soup):
+    features = {}
+
+    # Search for the specifications section
+    info_section = ad_soup.find("section", id="PostViewInformation")
+    if not info_section:
+        return features
+
+    # Take all <li> elements and extract features
+    list_items = info_section.find_all("li")
+    for li in list_items:
+        key_tag = li.find("p")   # Property name
+        if not key_tag:
+            continue
+
+        key = key_tag.get_text(strip=True)
+        value = None
+
+        # Search for the value related to the key
+        for child in li.find_all(["a", "span", "p"], recursive=False):
+            if child != key_tag:
+                value = child.get_text(strip=True)
+                break
+
+        # If no value found, try to take the second <p>
+        if not value:
+            all_ps = li.find_all("p")
+            if len(all_ps) > 1:
+                value = all_ps[1].get_text(strip=True)
+
+        # Store the result
+        if key and value:
+            features[key] = value
+
+    return features
+
+
+# ===============================
+# Determine the number of pages from pagination
+# ===============================
+response = requests.get(base_url, headers=headers)
+soup = BeautifulSoup(response.text, "html.parser")
+pagination = soup.find("ul", class_="sc-d9f6f7a0-2")
+
+if pagination:
+    last_page_num = max([int(li.get_text()) for li in pagination.find_all("li") if li.get_text().isdigit()])
+else:
+    last_page_num = 151  # If the website does not provide pages, use an estimate
+
+# ===============================
+# Loop to collect data from each page
+# ===============================
+for page in range(1, last_page_num + 1):
+    print(f"📄 Collecting data from page {page}...")
+    ads = get_ads_from_page(page)
+
+    # Handle each ad
+    for ad in ads:
+        title_tag = ad.find("h2")
+        price_tag = ad.find("div", class_="priceColor")
+        location_tag = ad.find("div", class_="darkGrayColor")
+
+        title = title_tag.text.strip() if title_tag else "No title"
+        price = price_tag.text.strip() if price_tag else "No price"
+        location = location_tag.text.strip() if location_tag else "No location"
+
+        ad_url = ad['href']
+        if not ad_url.startswith("http"):
+            ad_url = "https://ps.opensooq.com" + ad_url
+
+        try:
+            # Enter the ad page and extract details
+            ad_response = requests.get(ad_url, headers=headers, timeout=15)
+            ad_soup = BeautifulSoup(ad_response.text, "html.parser")
+
+            features = extract_features(ad_soup)
+            all_features_set.update(features.keys())
+
+            row = {
+                "الوصف": title,
+                "السعر": price,
+                "الموقع": location,
+                **features
+            }
+            data.append(row)
+
+        except Exception as e:
+            print("❌ Error:", e)
+            data.append({"الوصف": title, "السعر": price, "الموقع": location})
+
+        time.sleep(1)  # Small delay to protect the website from overload
+
+# ===============================
+# Save the results in a CSV file
+# ===============================
+fieldnames = ["الوصف", "السعر", "الموقع"] + sorted(all_features_set)
+with open("cars_all_features.csv", "w", newline="", encoding="utf-8") as file:
+    writer = csv.DictWriter(file, fieldnames=fieldnames)
+    writer.writeheader()
+    for row in data:
+        for feature in all_features_set:
+            if feature not in row:
+                row[feature] = "Not available"
+        writer.writerow(row)
+
+print(f"✅ {len(data)} ads saved in cars_all_features.csv")

@@ -1,0 +1,112 @@
+# ========= Step 2: Train on cars_train.xlsx =========
+!pip -q install catboost
+
+import os, numpy as np, pandas as pd
+from catboost import CatBoostRegressor, Pool
+from sklearn.model_selection import train_test_split
+from google.colab import files
+import json
+
+# 1) Upload training file manually instead of using a fixed name
+uploaded = files.upload()                  # Opens file picker dialog
+TRAIN_FILE = list(uploaded.keys())[0]      # The chosen file name
+
+# 2) Load training data
+df_train = pd.read_excel(TRAIN_FILE)
+TARGET = "price_nis"
+
+# 3) Detect mileage and city columns dynamically
+km_col = next((c for c in ["mileage_km_cleaned","mileage_km"] if c in df_train.columns), None)
+city_col = "المدينة" if "المدينة" in df_train.columns else ("city" if "city" in df_train.columns else None)
+assert km_col and city_col, "Mileage and City columns must exist."
+
+# 4) Define features: 8 base features + derived age
+NUM_COLS = ["year", "engine_cc_mean", km_col]
+CAT_COLS = ["النوع", "موديل", "fuel_type", "نظام الدفع", city_col]
+df = df_train.copy()
+
+# 5) Light cleaning
+# - Convert numeric columns to numeric
+# - Ensure categorical columns are string and fill NAs
+for c in NUM_COLS + [TARGET]:
+    df[c] = pd.to_numeric(df[c], errors="coerce")
+for c in CAT_COLS:
+    df[c] = df[c].astype("string").fillna("غير محدد")
+
+# Drop rows with missing numeric essentials (keep categoricals untouched)
+df = df.dropna(subset=["year","engine_cc_mean", km_col, TARGET]).reset_index(drop=True)
+
+# Derived feature: age
+df["age"] = 2025 - df["year"]
+NUM_COLS_PLUS = NUM_COLS + ["age"]
+
+X = df[NUM_COLS_PLUS + CAT_COLS]
+y = df[TARGET]
+
+# 6) Train/Validation split
+X_tr, X_va, y_tr, y_va = train_test_split(X, y, test_size=0.20, random_state=42)
+
+cat_idx = [X.columns.get_loc(c) for c in CAT_COLS]
+train_pool = Pool(X_tr, y_tr, cat_features=cat_idx)
+valid_pool = Pool(X_va, y_va, cat_features=cat_idx)
+
+# 7) Train CatBoost model
+# - Using MAE loss, with early stopping (od_wait=300)
+model = CatBoostRegressor(
+    iterations=5000,
+    learning_rate=0.03,
+    depth=10,
+    l2_leaf_reg=6.0,
+    random_strength=1.5,
+    bagging_temperature=0.5,
+    loss_function="MAE",
+    eval_metric="MAE",
+    random_seed=42,
+    verbose=100,
+    od_type="Iter",
+    od_wait=300
+)
+model.fit(train_pool, eval_set=valid_pool, use_best_model=True)
+
+# 8) Save model and metadata
+SAVE_DIR = "catboost_price_model"
+os.makedirs(SAVE_DIR, exist_ok=True)
+MODEL_PATH = os.path.join(SAVE_DIR, "model.cbm")
+META_PATH  = os.path.join(SAVE_DIR, "meta.json")
+
+model.save_model(MODEL_PATH)
+meta = {
+    "target": TARGET,
+    "num_cols": NUM_COLS_PLUS,
+    "cat_cols": CAT_COLS,
+    "km_col": km_col,
+    "city_col": city_col,
+    "train_file": TRAIN_FILE,
+}
+with open(META_PATH, "w", encoding="utf-8") as f:
+    json.dump(meta, f, ensure_ascii=False, indent=2)
+
+print(f"\n✅ Saved model -> {MODEL_PATH}")
+print(f"✅ Saved meta  -> {META_PATH}")
+
+
+#output
+
+#0:	learn: 45995.3793508	test: 51056.5550672	best:
+#51056.5550672 (0)	total: 51.5ms	remaining: 4m 17s
+#100:	learn: 20556.5829119	test: 26762.9577477	best: 
+#26762.9577477 (100)	total: 1.48s	remaining: 1m 11s
+#200:	learn: 17079.3253004	test: 25512.1161666	best: 
+#25512.1161666 (200)	total: 2.87s	remaining: 1m 8s
+#300:	learn: 14886.5773624	test: 25404.4876897	best: 
+#25312.3427022 (282)	total: 4.45s	remaining: 1m 9s
+#400:	learn: 12749.0832742	test: 25664.6527385	best: 
+#25312.3427022 (282)	total: 6.85s	remaining: 1m 18s
+#500:	learn: 11141.3061084	test: 25854.9863579	best: 
+#25312.3427022 (282)	total: 8.5s	remaining: 1m 16s
+#Stopped by overfitting detector  (300 iterations wait)
+
+#bestTest = 25312.3427
+#bestIteration = 282
+
+#Shrink model to first 283 iterations.

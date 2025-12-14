@@ -1,0 +1,66 @@
+# ==========================
+# 1) Import libraries + upload file
+# - Imports core libraries and tools
+# - Uploads an Excel file from the local device and captures its path
+# ==========================
+import pandas as pd
+import numpy as np
+from google.colab import files
+from sklearn.preprocessing import LabelEncoder
+
+# Upload a file from local device; 'uploaded' is a dict of {filename: bytes}
+uploaded = files.upload()
+# INPUT_PATH holds the first uploaded filename, which will be read by pandas
+INPUT_PATH = list(uploaded.keys())[0]
+
+# Read the uploaded Excel file into a DataFrame for preprocessing/encoding
+df = pd.read_excel(INPUT_PATH)
+
+# ==========================
+# 2) Identify categorical columns
+# - Detect columns with dtype object/category to encode them later
+# - Optionally add specific columns to force them as categorical if present
+# ==========================
+cat_cols = df.select_dtypes(include=["object","category"]).columns.tolist()
+
+# Optional list of columns to always treat as categorical (if they exist in df)
+force_categorical = [
+    "fuel_type","transmission","حالة الهيكل","الحالة","المدينة",
+    "اللون الداخلي","اللون الخارجي","الفئة","قطاع السيارة","مواصفات إقليمية"
+]
+# Union of detected categorical columns with forced categorical columns present in df
+cat_cols = list(set(cat_cols) | (set(force_categorical) & set(df.columns)))
+
+# ==========================
+# 3) Apply Label Encoding
+# - For each categorical column:
+#   * Create a LabelEncoder
+#   * fit_transform converts string categories to integer codes [0..n_classes-1]
+#   * Store the encoder for later reuse on new data with consistent mappings
+# ==========================
+encoders = {}
+for col in cat_cols:
+    le = LabelEncoder()
+    df[col] = le.fit_transform(df[col].astype(str))  # يحول النصوص لأرقام
+    encoders[col] = le  # نخزّن الـencoder لو بدنا نستخدمه لاحقًا على بيانات جديدة
+
+print("✅ تم تحويل كل الأعمدة التصنيفية إلى أرقام.")
+
+# ==========================
+# 4) Save the training-ready copy
+# - Persist the encoded DataFrame to an Excel file for downstream ML training
+# - Then download (note: download call below references a different filename as in original code)
+# ==========================
+OUTPUT_PATH = "cars_encoded_label.xlsx"
+df.to_excel(OUTPUT_PATH, index=False)
+print("تم حفظ الملف:", OUTPUT_PATH)
+
+
+
+from google.colab import files
+files.download("cars_encoded.xlsx")
+
+
+#output
+#✅ تم تحويل كل الأعمدة التصنيفية إلى أرقام.
+تم حفظ الملف: cars_encoded_label.xlsx

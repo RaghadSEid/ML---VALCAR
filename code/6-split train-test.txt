@@ -1,0 +1,29 @@
+# ========= Step 1: Split & Download =========
+import os
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from google.colab import files
+
+# 1) Upload the file manually from your device (instead of using a fixed name)
+uploaded = files.upload()                 # Opens a file selection dialog
+SRC_FILE = list(uploaded.keys())[0]       # Gets the chosen file name
+
+# 2) Read the uploaded Excel file into a DataFrame
+df = pd.read_excel(SRC_FILE)
+
+# 3) Split the data into 80/20 train-test sets (you can adjust the ratio if needed)
+train_df, test_df = train_test_split(df, test_size=0.20, random_state=42)
+
+# 4) Save the train and test splits as Excel files
+train_path = "cars_train.xlsx"
+test_path  = "cars_test.xlsx"
+train_df.to_excel(train_path, index=False)
+test_df.to_excel(test_path, index=False)
+
+print("✅ Created:", os.path.abspath(train_path))
+print("✅ Created:", os.path.abspath(test_path))
+print("Rows -> Train:", len(train_df), " | Test:", len(test_df))
+
+# 5) Download the two files back to your device
+files.download(train_path)
+files.download(test_path)

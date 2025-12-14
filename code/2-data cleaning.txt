@@ -1,0 +1,489 @@
+# ==========================
+# 1) Import libraries
+# ==========================
+import pandas as pd
+import numpy as np
+import re
+from google.colab import files
+from datetime import datetime
+
+# ==========================
+# 2) Upload the Excel file
+# ==========================
+uploaded = files.upload()             # Choose your file from the device
+file_name = list(uploaded.keys())[0]  # Uploaded file name
+
+# ==========================
+# 3) Load the data
+# ==========================
+df = pd.read_excel(file_name)
+n_rows_original = len(df)  # For later comparison
+
+# ==========================
+# 4) Standardize important column names
+# ==========================
+rename_map = {
+    "السعر": "price_nis",
+    "الكيلومترات": "mileage_km",
+    "year": "year",
+    "سنة الصنع": "year",
+    "الموديل": "model",
+    "model": "model",
+    "الماركة": "brand",
+    "brand": "brand",
+    "نوع الوقود": "fuel_type",
+    "نوع ناقل الحركة": "transmission",
+    "سعة المحرك (سي سي)": "engine_cc"
+}
+df = df.rename(columns=rename_map)
+
+# If the "model" column has a non-string structure (precaution)
+if "model" in df.columns and len(df) > 0:
+    v = df["model"].iloc[0]
+    if isinstance(v, (pd.Series, dict, list, tuple)):
+        df["model"] = df["model"].apply(
+            lambda x: x[1] if isinstance(x, (list, tuple, pd.Series)) and len(x) > 1
+            else (x[0] if isinstance(x, (list, tuple, pd.Series)) and len(x) > 0 else x)
+        )
+
+# ==========================
+# 5) Clean general text columns (does not modify original mileage_km)
+# ==========================
+for col in df.select_dtypes(include="object").columns:
+    try:
+        df[col] = (
+            df[col].astype(str)
+                   .str.strip()
+                   .str.replace(r"\s+", " ", regex=True)
+                   .str.replace("أ", "ا")
+                   .str.replace("إ", "ا")
+                   .str.replace("آ", "ا")
+                   .str.replace("ى", "ي")
+                   .str.replace("ة", "ه")
+                   .replace("nan", np.nan)
+        )
+    except Exception as e:
+        print(f"Skipping column {col} due to error: {e}")
+
+# ==========================
+# 6) Convert numeric columns (do not touch original mileage_km)
+# ==========================
+# parse_number(x): Converts any text that contains numbers (with spaces/commas) into a numeric value; returns NaN if no number is found.
+def parse_number(x):
+    if pd.isna(x): return np.nan
+    s = re.sub(r"[^\d]", "", str(x))
+    return float(s) if s else np.nan
+
+if "price_nis" in df.columns:
+    df["price_nis"] = df["price_nis"].apply(parse_number)
+
+if "year" in df.columns:
+    df["year"] = df["year"].apply(parse_number).astype("Int64")
+
+# --- 6.0) Convert "عدد المقاعد" to numeric (Int64) ---
+# Supports: Eastern digits, "5+2" (=7), "5-7"/"7/8" (take the maximum),
+# removes words like "seats/passengers", and constrains the logical range to 1..15
+eastern_digits = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+# _to_western_digits(s): Replace Eastern Arabic digits with Western ones and standardize punctuation.
+def _to_western_digits(s: str) -> str:
+    s = str(s)
+    s = s.translate(eastern_digits)
+    s = s.replace("٫", ".").replace("٬", ",")
+    return s
+
+# parse_seats(val): Parse seat count robustly (supports patterns like 5+2, 5-7, 7/8; picks the maximum; clamps to 1..15).
+def parse_seats(val):
+    if pd.isna(val):
+        return np.nan
+    s = _to_western_digits(val).lower()
+    for w in ["مقاعد", "مقعد", "ركاب", "راكب"]:
+        s = s.replace(w, "")
+    s = s.strip()
+
+    # 5 + 2 -> 7
+    m = re.search(r"(\d+)\s*\+\s*(\d+)", s)
+    if m:
+        n = int(m.group(1)) + int(m.group(2))
+        return pd.NA if n < 1 or n > 15 else n
+
+    # 5-7 or 7/8 or 5~7 -> take the maximum
+    m = re.search(r"(\d+)\s*[-–—/~]\s*(\d+)", s)
+    if m:
+        n = max(int(m.group(1)), int(m.group(2)))
+        return pd.NA if n < 1 or n > 15 else n
+
+    # If multiple numbers exist (e.g., "7 (3 rows)"), take the maximum
+    nums = re.findall(r"\d+", s)
+    if nums:
+        n = max(int(x) for x in nums)
+        return pd.NA if n < 1 or n > 15 else n
+
+    return np.nan
+
+if "عدد المقاعد" in df.columns:
+    df["عدد المقاعد"] = df["عدد المقاعد"].apply(parse_seats).astype("Int64")
+
+# ==========================
+# 6.1) Normalize categorical values (Arabic)
+# ==========================
+# _norm_ar(s): Simple Arabic text normalization (letters/spaces) for consistent categorical values.
+def _norm_ar(s):
+    """Simple Arabic text normalization: spaces + common letters"""
+    if pd.isna(s): return s
+    s = str(s).strip().lower()
+    s = (s.replace("أ","ا").replace("إ","ا").replace("آ","ا")
+           .replace("ى","ي").replace("ة","ه"))
+    return s
+
+# -------- fuel_type --------
+if "fuel_type" in df.columns:
+    # Keep raw text to detect PHEV before normalization
+    ft_raw0 = df["fuel_type"].astype(str)
+
+    # Normalize in Arabic (general rules)
+    ft_norm = df["fuel_type"].apply(_norm_ar)
+    map_ft_ar = {
+        # Gasoline
+        "بنزين":"بنزين", "بترول":"بنزين", "gasoline":"بنزين", "petrol":"بنزين",
+        # Diesel
+        "ديزل":"ديزل", "diesel":"ديزل",
+        # Hybrid (regular)
+        "هايبرد":"هايبرد", "hybrid":"هايبرد",
+        # Electric
+        "كهرب":"كهرباء", "كهربائي":"كهرباء", "electric":"كهرباء", "ev":"كهرباء"
+    }
+    df["fuel_type"] = ft_norm.map(map_ft_ar).fillna(df["fuel_type"].astype(str).str.strip())
+
+    # Detect PHEV (plug-in hybrid) from the raw text
+    phev_mask = ft_raw0.str.lower().str.contains(
+        r"(?:plug[\s\-]?in|phev|قاب(?:ل|له).{0,3}للشحن|بلج)",
+        regex=True, na=False
+    )
+    # If PHEV → assign the dedicated category
+    df.loc[phev_mask, "fuel_type"] = "هايبرد قابلة للشحن"
+
+# -------- transmission --------
+if "transmission" in df.columns:
+    tr_norm = df["transmission"].apply(_norm_ar)
+
+    # _map_tr_ar(x, original): Map transmission text into {Automatic, Manual, CVT} based on Arabic/English keywords; otherwise keep original.
+    def _map_tr_ar(x, original):
+        if pd.isna(x): return np.nan
+        # Automatic (includes Tiptronic and "auto")
+        if ("اوتو" in x) or ("اوتومات" in x) or ("اوتوماتيك" in x) \
+           or ("auto" in x) or ("تبترونيك" in x) or ("تيبترونيك" in x):
+            return "اوتوماتيك"
+        # Manual
+        if ("عادي" in x) or ("مانيو" in x) or ("مانيول" in x) or ("manual" in x):
+            return "عادي"
+        # CVT
+        if "cvt" in x or "سي في تي" in x:
+            return "سي في تي"
+        # Unknown → keep the original text
+        return str(original).strip()
+
+    df["transmission"] = [
+        _map_tr_ar(x, orig) for x, orig in zip(tr_norm, df["transmission"])
+    ]
+
+# ==========================
+# 6.2) Clean/Extract mileage
+# ==========================
+# normalize_km_text(s): Clean raw mileage text, standardize punctuation, and convert words like "ألف" to "000".
+def normalize_km_text(s: str) -> str:
+    if s is None: return ""
+    s = str(s)
+    s = (s.replace("كم", "")
+           .replace("كيلومتر", "")
+           .replace("كيلومترات", "")
+           .replace("،", ",")
+           .replace("٫", ".")
+           .replace("–", "-")
+           .replace("—", "-")
+           .replace("~", "-")
+           .replace("الى", "-")
+           .replace("إلى", "-")
+           .replace("الي", "-"))
+    s = s.replace("الف", "000")
+    return s
+
+# extract_numbers(s): Extract all numeric tokens from a string (supports thousand separators) as integers.
+def extract_numbers(s: str):
+    parts = re.findall(r"\d{1,3}(?:[,\.\s]\d{3})+|\d+", s)
+    out = []
+    for p in parts:
+        num = re.sub(r"[^\d]", "", p)
+        if num:
+            try: out.append(int(num))
+            except: pass
+    return out
+
+# km_from_text(s): Convert free-text mileage to a numeric value; for ranges a-b take the average; drop unrealistic values.
+def km_from_text(s: str):
+    s_norm = normalize_km_text(s)
+    nums = extract_numbers(s_norm)
+    if "-" in s_norm and len(nums) >= 2:
+        mn, mx = min(nums[0], nums[1]), max(nums[0], nums[1])
+        val = (mn + mx) / 2.0
+    elif len(nums) >= 1:
+        val = float(nums[0])
+    else:
+        return np.nan
+    if val < 0 or val > 1_500_000:
+        return np.nan
+    return val
+
+mileage_km_raw_text = df["mileage_km"].astype(str) if "mileage_km" in df.columns else pd.Series([np.nan]*len(df))
+df["mileage_km_cleaned"] = mileage_km_raw_text.apply(km_from_text)
+
+# ==========================
+# 6.3) Generate engine_cc_mean
+# ==========================
+# _normalize_engine_text(s): Clean engine capacity text (remove CC markers; standardize punctuation).
+def _normalize_engine_text(s: str) -> str:
+    if s is None: return ""
+    s = str(s)
+    s = (s.replace("سي سي", "")
+           .replace("سي.سي", "")
+           .replace("CC", "")
+           .replace("cc", "")
+           .replace("،", ",")
+           .replace("٫", ".")
+           .replace("–", "-")
+           .replace("—", "-")
+           .replace("~", "-")
+           .replace("الى", "-")
+           .replace("إلى", "-")
+           .replace("الي", "-"))
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+# _extract_ints_engine(text): Extract integer numbers from engine capacity strings (supports thousand separators).
+def _extract_ints_engine(text: str):
+    parts = re.findall(r"\d{1,3}(?:[,\s]\d{3})+|\d+", text)
+    nums = []
+    for p in parts:
+        num = re.sub(r"[^\d]", "", p)
+        if num:
+            try: nums.append(int(num))
+            except: pass
+    return nums
+
+# engine_cc_mean_from_text(val): Convert engine capacity text to a numeric mean; for x-y ranges take the average; validate bounds 100..10000.
+def engine_cc_mean_from_text(val):
+    if pd.isna(val): return np.nan
+    s = _normalize_engine_text(val)
+    nums = _extract_ints_engine(s)
+    if "-" in s and len(nums) >= 2:
+        mn, mx = min(nums[0], nums[1]), max(nums[0], nums[1])
+        mean_val = (mn + mx) / 2.0
+    elif len(nums) >= 1:
+        mean_val = float(nums[0])
+    else:
+        return np.nan
+    if mean_val < 100 or mean_val > 10000:
+        return np.nan
+    return mean_val
+
+if "engine_cc" in df.columns:
+    df["engine_cc_mean"] = df["engine_cc"].apply(engine_cc_mean_from_text)
+
+# ==========================
+# 7) Drop agreed/irrelevant/duplicate columns
+# ==========================
+drop_low_cov = [
+    "التأمين","الترخيص","الجمرك","brand","المقاس","model","سعة البطارية","سعة المحرك",
+    "مدة الإيجار","مدى البطارية","مواصفات تقنية","مواصفات خارجية","مواصفات داخلية","نوع الهيكل","هل لديك خدمة توصيل؟"
+]
+drop_irrelevant_or_dup = [
+    "mileage_km",           # We have the cleaned version
+    "engine_cc",            # We have the numeric mean
+    "القسم الرئيسي",        # Constant
+    "القسم الفرعي",         # Mostly constant (~94% one category)
+    "طريقة الدفع",          # Administrative / ad
+    "لوحة السيارة",         # Administrative / registration
+    "الحي / المنطقة"        # Decision: rely on the city only
+]
+df = df.drop(columns=drop_low_cov + drop_irrelevant_or_dup, errors="ignore")
+
+# ==========================
+# 8) Confirm row counts + save a single file
+# ==========================
+n_rows_final = len(df)
+print(f"عدد الصفوف (قبل): {n_rows_original} | (بعد): {n_rows_final}")
+if n_rows_final == n_rows_original:
+    print("✅ لا يوجد حذف صفوف: العدد متطابق.")
+else:
+    print(⚠️ انتبه: عدد الصفوف تغيّر. الكود لا يحذف صفوف، تحقق من قراءة الورقة/الملف.")
+
+# ==========================
+# 9) Drop rows with missing label (price_nis)
+# ==========================
+if "price_nis" in df.columns:
+    before_drop = len(df)
+    df = df.dropna(subset=["price_nis"])
+    after_drop = len(df)
+    print(f"🗑️ تم حذف {before_drop - after_drop} صفوف بسبب غياب السعر (label)")
+
+# ==========================
+# 10) Impute missing values
+#    - Categorical: "Unknown"
+#    - Numeric: median
+#    * Without creating missing-indicator columns
+# ==========================
+
+# Columns to force as categorical even if dtype is object/mixed
+force_categorical = [
+    "fuel_type","transmission","حالة الهيكل","الحالة","المدينة",
+    "اللون الداخلي","اللون الخارجي","الفئة","قطاع السيارة","مواصفات إقليمية"
+]
+
+# Categorical columns (by dtype or forced) excluding price_nis
+cat_cols = set(df.select_dtypes(include=["object","category"]).columns) | (set(force_categorical) & set(df.columns))
+cat_cols = list(cat_cols - {"price_nis"})
+
+# Numeric columns excluding price_nis
+num_cols = list(df.select_dtypes(include=["number"]).columns)
+if "price_nis" in num_cols:
+    num_cols.remove("price_nis")
+
+# Fill categorical columns
+for col in cat_cols:
+    if col in df.columns:
+        df[col] = df[col].fillna("Unknown")
+
+# Fill numeric columns with median
+for col in num_cols:
+    if col in df.columns:
+        median_val = df[col].median(skipna=True)
+        df[col] = df[col].fillna(median_val)
+
+out_path = "cars_cleaned.xlsx"
+df.to_excel(out_path, index=False)
+files.download(out_path)
+print("📦 تم حفظ وتنزيل ملف واحد: cars_cleaned.xlsx")
+print("➕ الأعمدة المضافة/المعدّلة: fuel_type (موحّد), transmission (موحّد), mileage_km_cleaned, engine_cc_mean, عدد المقاعد (رقمي)")
+
+
+#output
+#عدد الصفوف (قبل): 4572 | (بعد): 4572
+#✅ لا يوجد حذف صفوف: العدد متطابق.
+#🗑️ تم حذف 3 صفوف بسبب غياب السعر (label)
+#📦 تم حفظ وتنزيل ملف واحد: cars_cleaned.xlsx
+#➕ الأعمدة المضافة/المعدّلة: fuel_type (موحّد), transmission (موحّد), mileage_km_cleaned, engine_cc_mean, عدد المقاعد (رقمي)
+
+
+######################################################################
+
+# ==========================
+# 1) Settings
+# ==========================
+AUTO_DROP   = True   # Keep False for testing; True to drop and save.
+OUTPUT_PATH = "cars_cleaned_row_lightdrop.xlsx"
+
+# ==========================
+# 2) Import libraries + upload file
+# ==========================
+import pandas as pd
+import numpy as np
+from google.colab import files
+
+# Upload file from your device
+uploaded = files.upload()
+INPUT_PATH = list(uploaded.keys())[0]  # Uploaded file name
+
+# ==========================
+# 3) Load data
+# ==========================
+df = pd.read_excel(INPUT_PATH)
+n_original = len(df)
+
+# ==========================
+# 4) Duplicates
+# ==========================
+dup_idx = df[df.duplicated()].index
+n_dup = len(dup_idx)
+
+# ==========================
+# 5) Outlier check (lighter)
+# ==========================
+candidate_cols = [
+    "price_nis","mileage_km","year",
+    "engine_cc","engine_cc_mean",
+    "horsepower","hp","power_kw"
+]
+present_cols = [c for c in candidate_cols if c in df.columns]
+
+# Logical bounds (sanity)
+bounds = {
+    "price_nis": (1000, 1_000_000),
+    "mileage_km": (0, 1_000_000),
+    "year": (1985, 2025),
+    "engine_cc": (600, 7000),
+    "engine_cc_mean": (600, 7000),
+    "horsepower": (30, 1500),
+    "hp": (30, 1500),
+    "power_kw": (20, 1100),
+}
+
+# Light IQR with k=3; require anomaly in two or more columns
+k = 3.0
+extreme_flags = pd.DataFrame(index=df.index)   # Empty with the same number of rows
+
+for col in present_cols:
+    s = pd.to_numeric(df[col], errors="coerce")
+    Q1, Q3 = s.quantile(0.25), s.quantile(0.75)
+    IQR = Q3 - Q1 if pd.notna(Q3) and pd.notna(Q1) else 0
+    if IQR == 0 or pd.isna(IQR):
+        extreme_flags[col] = False
+        continue
+    low, high = Q1 - k*IQR, Q3 + k*IQR
+    extreme_flags[col] = ((s < low) | (s > high)).fillna(False)
+
+multi_extreme_idx = extreme_flags[extreme_flags.sum(axis=1) >= 2].index
+n_multi_extreme = len(multi_extreme_idx)
+
+# Values outside logical bounds
+sanity_idx = set()
+for col in present_cols:
+    s = pd.to_numeric(df[col], errors="coerce")
+    lo, hi = bounds.get(col, (-np.inf, np.inf))
+    bad = s[(s.notna()) & ((s < lo) | (s > hi))].index
+    sanity_idx.update(bad)
+n_sanity = len(sanity_idx)
+
+# ==========================
+# 6) Final union of rows to drop
+# ==========================
+to_drop_idx = set(dup_idx) | set(multi_extreme_idx) | set(sanity_idx)
+n_to_drop_total = len(to_drop_idx)
+
+print("الصفوف الكلية:", n_original)
+print("التكرارات:", n_dup)
+print("الشذوذ القوي (≥ عمودين):", n_multi_extreme)
+print("قيم غير منطقية (sanity):", n_sanity)
+print("الإجمالي المرشح للحذف:", n_to_drop_total)
+
+# ==========================
+# 7) Optional drop and save
+# ==========================
+if AUTO_DROP:
+    df_clean = df.drop(index=list(to_drop_idx)).reset_index(drop=True)
+    print("بعد الحذف:", len(df_clean))
+    df_clean.to_excel(OUTPUT_PATH, index=False)
+    print("تم حفظ الملف:", OUTPUT_PATH)
+else:
+    print(⚠️ لم يتم الحذف لأن AUTO_DROP=False. فعّلها للحذف والحفظ.")
+
+from google.colab import files
+files.download("cars_cleaned_row_lightdrop.xlsx")
+
+#output
+#الصفوف الكلية: 4569
+#التكرارات: 89
+#الشذوذ القوي (≥ عمودين): 0
+#قيم غير منطقية (sanity): 163
+#الإجمالي المرشح للحذف: 247
+#بعد الحذف: 4322
+#تم حفظ الملف: cars_cleaned_row_lightdrop.xlsx

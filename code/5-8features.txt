@@ -1,0 +1,62 @@
+import os, re
+import numpy as np
+import pandas as pd
+from google.colab import files
+
+# 1) Upload file manually from your device
+uploaded = files.upload()             # Opens a file selection dialog
+FILE = list(uploaded.keys())[0]       # Takes the name of the chosen file
+df = pd.read_excel(FILE)
+
+# 2) Define base feature columns
+BASE_NUM = ["year", "engine_cc_mean"]
+BASE_CAT = ["النوع", "موديل", "fuel_type", "نظام الدفع"]
+TARGET   = "price_nis"
+
+# 3) unify_drive_ar(val): Standardizes the "drive system" column in Arabic into consistent categories
+def unify_drive_ar(val):
+    if pd.isna(val):
+        return np.nan
+    s = str(val).strip().lower()
+    s_comp = re.sub(r"\s+", "", s)
+    s_comp = s_comp.replace("×","x").replace("＊","*").replace("٤","4")
+
+    # Four-wheel drive 4x4 or 4*4
+    if any(x in s_comp for x in ["4x4","4*4","4wd","دفعرباعي4*4"]):
+        return "دفع رباعي 4×4"
+    if "رباعي" in s and "مستمر" in s:
+        return "دفع رباعي مستمر"
+    if "awd" in s_comp:
+        return "دفع رباعي مستمر"
+    if "fwd" in s_comp or "امامي" in s or "أمامي" in s:
+        return "دفع أمامي"
+    if "rwd" in s_comp or "خلفي" in s:
+        return "دفع خلفي"
+    return np.nan
+
+df["نظام الدفع"] = df["نظام الدفع"].apply(unify_drive_ar)
+
+# 4) Detect mileage and city columns dynamically
+km_col = "mileage_km_cleaned" if "mileage_km_cleaned" in df.columns else "mileage_km"
+city_col = "المدينة" if "المدينة" in df.columns else "city"
+
+# 5) Final columns (8 features + target price)
+FEATURES_8 = BASE_NUM + ["النوع","موديل","fuel_type","نظام الدفع", km_col, city_col]
+cols_out = FEATURES_8 + [TARGET]
+
+# 6) Cleaning step: drop rows missing essential values
+for c in ["year","engine_cc_mean", km_col, TARGET]:
+    df[c] = pd.to_numeric(df[c], errors="coerce")
+
+df_out = df[cols_out].dropna(subset=["نظام الدفع","year","engine_cc_mean", km_col, TARGET])
+
+# 7) Save and download the final dataset
+SAVE_PATH = "cars_8features_with_price.xlsx"
+df_out.to_excel(SAVE_PATH, index=False)
+
+print("✅ تم إنشاء الملف:", SAVE_PATH)
+print("توزيع نظام الدفع:")
+print(df_out["نظام الدفع"].value_counts())
+
+files.download(SAVE_PATH)  # Downloads the file to your device
+
